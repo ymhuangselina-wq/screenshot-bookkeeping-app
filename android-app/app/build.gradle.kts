@@ -31,8 +31,11 @@ android {
         applicationId = if (personalMode) "com.example.screenshotbookkeeping" else "com.example.screenshotbookkeeping.invite"
         minSdk = 26
         targetSdk = 35
-        versionCode = if (personalMode) 21 else 36
-        versionName = if (personalMode) "1.1.1" else "1.1.0-invite"
+        if (personalMode && providers.gradleProperty("arm64Only").orNull == "true") {
+            ndk.abiFilters.add("arm64-v8a")
+        }
+        versionCode = if (personalMode) 62 else 36
+        versionName = if (personalMode) "1.1.3-trip-route.1" else "1.1.0-invite"
         buildConfigField("String", "SERVICE_URL", "\"$serviceUrl\"")
         buildConfigField("boolean", "PERSONAL_MODE", personalMode.toString())
         buildConfigField("String", "PERSONAL_ACCESS_KEY", "\"$personalAccessKey\"")
@@ -61,6 +64,7 @@ android {
 }
 
 dependencies {
+    implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
     val composeBom = platform("androidx.compose:compose-bom:2025.05.01")
     implementation(composeBom)
     androidTestImplementation(composeBom)

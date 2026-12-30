@@ -7,11 +7,14 @@ import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.encodeToString
 import kotlinx.coroutines.sync.Mutex
@@ -46,7 +49,9 @@ data class UiState(
     val operationMessage: String? = null,
     val syncingOptionFieldId: String? = null,
     val serviceBuild: String? = null,
-    val lastSavedRecordUrl: String? = null
+    val lastSavedRecordUrl: String? = null,
+    val recognizing: Boolean = false,
+    val paymentStatus: String? = null
 )
 
 enum class BookScreen { NONE, LIST, MANAGE, CONNECT, MAP_FIELDS, MANAGE_FIELDS }
@@ -61,6 +66,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val settings = SecureSettings(application)
     private val api = ApiClient(settings)
     private val taskMutex = Mutex()
+    private var recognitionWaitJob: Job? = null
+    private var recognitionJob: Job? = null
+    private var paymentIntakeJob: Job? = null
+    private var paymentRecognitionJob: Job? = null
     private val _state = MutableStateFlow(UiState(
         configured = settings.isConfigured,
         settingsOpen = !settings.isConfigured,
@@ -175,6 +184,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 return
             }
         }
+        recognitionWaitJob?.cancel()
         _state.value = _state.value.copy(
             form = dynamicEmptyForm(_state.value.config),
             imageUri = null,
@@ -184,6 +194,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             saveSucceeded = false,
             lastSavedRecordUrl = null,
             optionSuggestions = emptyMap(),
+            recognizing = false,
             toastMessage = "可以开始记下一笔了"
         )
     }
@@ -224,6 +235,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 return
             }
         }
+        recognitionWaitJob?.cancel()
         _state.value = _state.value.copy(
             form = dynamicEmptyForm(_state.value.config),
             imageUri = null,
@@ -231,6 +243,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             message = null,
             error = null,
             optionSuggestions = emptyMap(),
+            recognizing = false,
             saveSucceeded = false,
             lastSavedRecordUrl = null,
             toastMessage = "已清空输入，正在同步当前账本的字段和选项…"
@@ -245,6 +258,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 imageUri = null,
                 requestId = UUID.randomUUID().toString(),
                 optionSuggestions = emptyMap(),
+                recognizing = false,
                 settingsOpen = false,
                 toastMessage = "当前页面已刷新，字段和选项已同步"
             )
@@ -264,6 +278,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
     fun closeBooks() { _state.value = _state.value.copy(bookScreen = BookScreen.NONE, inspection = null, mappingDrafts = emptyList(), error = null) }
     fun startBookkeepingFromManagedBook() {
+        recognitionWaitJob?.cancel()
+        recognitionJob?.cancel()
         _state.value = _state.value.copy(
             bookScreen = BookScreen.NONE,
             inspection = null,
@@ -271,6 +287,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             form = dynamicEmptyForm(_state.value.config),
             imageUri = null,
             requestId = UUID.randomUUID().toString(),
+            recognizing = false,
             message = null,
             error = null
         )
@@ -294,13 +311,49 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             inspection.target.copy(tableId = table.table_id, sourceUrl = inspection.sourceUrl), emptyList()
         ))
         val config = books.books.firstOrNull { it.id == books.currentBookId }?.let(::configFromBook) ?: api.config()
+        recognitionWaitJob?.cancel()
         _state.value = _state.value.copy(books = books, config = config, bookScreen = BookScreen.NONE, inspection = null,
-            mappingDrafts = emptyList(), form = dynamicEmptyForm(config), imageUri = null, message = null, toastMessage = "已切换到“${config.tableName}”")
+            mappingDrafts = emptyList(), form = dynamicEmptyForm(config), imageUri = null, recognizing = false, message = null, toastMessage = "已切换到“${config.tableName}”")
     }
     fun requestSwitchBook(bookId: String) {
+        if (_state.value.processingBookId != null) return
         if (bookId == _state.value.books.currentBookId) { closeBooks(); return }
+        if (_state.value.recognizing && _state.value.imageUri != null) {
+            interruptRecognitionAndSwitch(bookId)
+            return
+        }
+        if (_state.value.busy) return
         if (hasDraft(_state.value)) _state.value = _state.value.copy(switchPromptBookId = bookId, openFieldsAfterSwitch = false)
         else switchBook(bookId, false, false)
+    }
+    private fun interruptRecognitionAndSwitch(bookId: String) {
+        val imageUri = _state.value.imageUri ?: return
+        val waiting = recognitionWaitJob
+        val recognizing = recognitionJob
+        _state.value = _state.value.copy(
+            requestId = UUID.randomUUID().toString(),
+            recognizing = false,
+            processingBookId = bookId,
+            switchPromptBookId = null,
+            message = "正在切换账本，随后继续识别…",
+            error = null
+        )
+        viewModelScope.launch {
+            try {
+                withTimeout(65_000) {
+                    waiting?.cancelAndJoin()
+                    recognizing?.cancelAndJoin()
+                    while (_state.value.busy) delay(50)
+                }
+                switchBook(bookId, false, false, imageUri)
+            } catch (_: TimeoutCancellationException) {
+                _state.value = _state.value.copy(
+                    processingBookId = null,
+                    message = null,
+                    error = "前一项操作尚未结束，请稍后重试切换"
+                )
+            }
+        }
     }
     fun openBookFields(bookId: String) {
         if (bookId == _state.value.books.currentBookId) { enterManageCurrentFields(BookScreen.MANAGE); return }
@@ -321,6 +374,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         switchBook(bookId, false, current.openFieldsAfterSwitch, current.imageUri)
     }
     private fun switchBook(bookId: String, saveDraft: Boolean, openFields: Boolean, reparseUri: Uri? = null) {
+        if (_state.value.busy) return
         val beforeSwitch = _state.value
         val localBook = beforeSwitch.books.books.firstOrNull { it.id == bookId }
         if (openFields && !saveDraft && localBook != null) {
@@ -364,11 +418,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     openFieldsAfterSwitch = false,
                     form = dynamicEmptyForm(config),
                     imageUri = reparseUri,
+                    recognizing = false,
                     requestId = UUID.randomUUID().toString(),
                     message = if (reparseUri != null) "已切换账本，正在按新字段重新识别…" else null,
                     toastMessage = if (openFields) null else "已切换到“${config.tableName}”"
                 )
-                if (reparseUri != null) acceptSharedImage(reparseUri)
+                if (reparseUri != null && paymentIntakeJob?.isActive != true) acceptSharedImage(reparseUri)
             } catch (error: Exception) {
                 if (openFields && !saveDraft) _state.value = beforeSwitch
                 throw error
@@ -646,83 +701,173 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun acceptSharedImage(uri: Uri) {
+        paymentIntakeJob?.cancel()
+        paymentRecognitionJob?.cancel()
+        recognitionWaitJob?.cancel()
+        recognitionJob?.cancel()
         _state.value = _state.value.copy(
             imageUri = uri,
             message = "已收到截图，正在识别…",
+            paymentStatus = null,
             error = null,
             requestId = UUID.randomUUID().toString(),
-            optionSuggestions = emptyMap()
+            optionSuggestions = emptyMap(),
+            recognizing = settings.isConfigured
         )
         if (!settings.isConfigured) { _state.value = _state.value.copy(settingsOpen = true); return }
         parseWhenReady(uri)
     }
 
     fun acceptPaymentNotification(notice: PaymentNotice) {
-        if (_state.value.config == null && settings.isConfigured) {
-            viewModelScope.launch {
-                try {
-                    withTimeout(65_000) { while (_state.value.busy) delay(50) }
-                    if (_state.value.config == null) {
-                        _state.value = _state.value.copy(error = "账本未加载成功，请刷新后再次点击记账提醒")
-                    } else acceptPaymentNotification(notice)
-                } catch (_: TimeoutCancellationException) {
-                    _state.value = _state.value.copy(error = "账本加载超时，请刷新后再次点击记账提醒")
-                }
-            }
-            return
-        }
-        val config = _state.value.config
-        val amount = notice.amount.toDoubleOrNull()?.let { String.format(java.util.Locale.US, "%.2f", kotlin.math.abs(it)) }
-            ?: notice.amount
-        val form = if (config?.fields?.isNotEmpty() == true) {
-            val values = buildMap {
-                config.fields.forEach { field ->
-                    val name = field.displayName
-                    when {
-                        field.fieldType == 5 && name.contains(Regex("日期|时间")) -> put(field.fieldId, now())
-                        field.fieldType == 2 && name.contains(Regex("金额|支出|费用|付款")) -> put(field.fieldId, amount)
-                        (field.primary || name.contains(Regex("名称|商户|用途|目的|摘要"))) && field.fieldType == 1 -> put(field.fieldId, notice.merchant)
-                        (field.fieldType == 3 || field.fieldType == 4) && name.contains(Regex("支付平台|支付方式|付款方式")) && notice.platform in field.options -> put(field.fieldId, notice.platform)
-                    }
-                }
-            }
-            LedgerForm(dynamicValues = values)
-        } else {
-            LedgerForm(
-                date = now(),
-                purpose = notice.merchant,
-                amount = amount,
-                paymentPlatform = notice.platform,
-                note = "来自支付成功通知"
-            )
-        }
-        _state.value = _state.value.copy(
-            form = form,
-            bookScreen = BookScreen.NONE,
+        paymentIntakeJob?.cancel()
+        paymentRecognitionJob?.cancel()
+        recognitionWaitJob?.cancel()
+        recognitionJob?.cancel()
+
+        val current = _state.value
+        val prefilled = !current.busy && current.processingBookId == null
+        val initialForm = paymentDraft(current.config, notice)
+        val requestId = UUID.randomUUID().toString()
+        _state.value = current.copy(
+            form = if (prefilled) initialForm else current.form,
             settingsOpen = false,
+            bookScreen = BookScreen.NONE,
+            switchPromptBookId = null,
+            fieldsConfirmPending = false,
             imageUri = null,
-            requestId = UUID.randomUUID().toString(),
-            message = "已根据${notice.platform.ifBlank { "支付" }}通知填充，请确认后保存",
+            requestId = requestId,
+            recognizing = false,
+            paymentStatus = if (current.config == null) "已收到支付通知，正在加载账本…" else "已收到支付通知，正在准备填单…",
+            message = null,
             error = null,
             saveSucceeded = false,
             lastSavedRecordUrl = null,
-            optionSuggestions = emptyMap(),
-            toastMessage = "已填入 ¥$amount · ${notice.merchant}"
+            optionSuggestions = emptyMap()
         )
+
+        paymentIntakeJob = viewModelScope.launch {
+            val ready = state.first { !it.busy && it.processingBookId == null }
+            val config = ready.config
+            val useInitialForm = prefilled && config == current.config
+            val draft = if (useInitialForm) initialForm else paymentDraft(config, notice)
+            _state.value = ready.copy(
+                form = if (useInitialForm) ready.form else draft,
+                settingsOpen = false,
+                bookScreen = BookScreen.NONE,
+                imageUri = null,
+                requestId = requestId,
+                error = null,
+                optionSuggestions = emptyMap(),
+                saveSucceeded = false,
+                lastSavedRecordUrl = null,
+                paymentStatus = null,
+                message = when {
+                    config == null -> "已收到支付通知，请连接或刷新账本后填写"
+                    else -> "已填入通知中可用的信息，请确认后保存"
+                }
+            )
+            if (config != null && config.fields.isNotEmpty() && notice.sourceText.isNotBlank() && !ready.demoMode) {
+                recognizePaymentNotice(notice, config, draft, requestId)
+            }
+        }
+    }
+
+    private fun recognizePaymentNotice(notice: PaymentNotice, config: AppConfig, draft: LedgerForm, requestId: String) {
+        _state.value = _state.value.copy(paymentStatus = "正在识别支付通知，可先核对已有内容", message = null)
+        launchTask(onStarted = { paymentRecognitionJob = it }) {
+            try {
+                val result = withTimeout(55_000) {
+                    val image = withContext(Dispatchers.Default) { ImageEncoder.textToJpegDataUrl(notice.sourceText) }
+                    api.parse(ParseRequest(image, now()))
+                }
+                val current = _state.value
+                if (current.requestId != requestId || current.config != config) return@launchTask
+                if (!result.supported || result.values.isEmpty()) {
+                    _state.value = current.copy(message = "未能补全账目，请核对或手动填写")
+                    return@launchTask
+                }
+                val fields = config.fields.associateBy { it.fieldId }
+                val displayed = sanitizeRecognizedValues(fields, result.values).mapValues { (id, value) ->
+                    when {
+                        fields[id]?.fieldType == 5 -> toDisplayDate(value)
+                        fields[id]?.fieldType == 2 && fields[id]?.displayName?.contains(paymentAmountField) == true -> paymentAmount(value)
+                        else -> value
+                    }
+                }
+                val unchanged = displayed.filter { (id, value) ->
+                    value.isNotBlank() && current.form.dynamicValues[id].orEmpty() == draft.dynamicValues[id].orEmpty()
+                }
+                val suggestions = result.suggestedOptions.filterKeys { id ->
+                    current.form.dynamicValues[id].orEmpty() == draft.dynamicValues[id].orEmpty()
+                }
+                _state.value = current.copy(
+                    form = current.form.copy(dynamicValues = current.form.dynamicValues + unchanged),
+                    optionSuggestions = suggestions,
+                    message = result.warnings.takeIf { it.isNotEmpty() }?.joinToString("；") ?: "识别完成，请确认后保存"
+                )
+            } catch (_: TimeoutCancellationException) {
+                if (_state.value.requestId == requestId) {
+                    _state.value = _state.value.copy(message = "识别超时，已有内容已保留，可手动填写")
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                if (_state.value.requestId == requestId) {
+                    _state.value = _state.value.copy(
+                        loginRequired = error is ApiFailure && error.status == 401,
+                        message = "未能补全账目，已有内容已保留，可手动填写"
+                    )
+                }
+            } finally {
+                if (_state.value.requestId == requestId) _state.value = _state.value.copy(paymentStatus = null)
+            }
+        }
+    }
+
+    private fun paymentDraft(config: AppConfig?, notice: PaymentNotice): LedgerForm {
+        val amount = paymentAmount(notice.amount)
+        if (config?.fields.isNullOrEmpty()) {
+            return LedgerForm(
+                date = displayNow(),
+                purpose = notice.merchant,
+                amount = amount,
+                paymentPlatform = notice.platform,
+                note = "来自支付通知"
+            )
+        }
+        val initial = dynamicEmptyForm(config)
+        val values = buildMap {
+            config?.fields.orEmpty().forEach { field ->
+                when {
+                    field.fieldType == 2 && field.displayName.contains(paymentAmountField) && amount.isNotBlank() -> put(field.fieldId, amount)
+                    field.fieldType == 1 && (field.primary || field.displayName.contains(Regex("名称|商户|用途|目的|摘要"))) ->
+                        put(field.fieldId, notice.merchant)
+                    field.fieldType in 3..4 && field.displayName.contains(Regex("支付平台|支付方式|支付渠道|付款方式")) && notice.platform in field.options ->
+                        put(field.fieldId, notice.platform)
+                }
+            }
+        }
+        return initial.copy(dynamicValues = initial.dynamicValues + values)
     }
 
     fun retryParse() { _state.value.imageUri?.let(::parseWhenReady) }
     private fun parseWhenReady(uri: Uri) {
-        viewModelScope.launch {
+        recognitionWaitJob?.cancel()
+        val requestId = _state.value.requestId
+        _state.value = _state.value.copy(recognizing = true)
+        recognitionWaitJob = viewModelScope.launch {
             try {
                 withTimeout(65_000) { while (_state.value.busy) delay(50) }
-                if (_state.value.imageUri == uri) parse(uri)
+                if (_state.value.imageUri == uri && _state.value.requestId == requestId) parse(uri)
+                else if (_state.value.requestId == requestId) _state.value = _state.value.copy(recognizing = false)
             } catch (_: TimeoutCancellationException) {
-                _state.value = _state.value.copy(error = "前一项操作尚未完成，请稍后点击重新识别", message = null)
+                if (_state.value.requestId == requestId) {
+                    _state.value = _state.value.copy(recognizing = false, error = "前一项操作尚未完成，请稍后点击重新识别", message = null)
+                }
             }
         }
     }
-    private fun parse(uri: Uri) = launchTask {
+    private fun parse(uri: Uri) = launchTask(recognitionRequestId = _state.value.requestId, onStarted = { recognitionJob = it }) {
         val parseRequestId = _state.value.requestId
         if (_state.value.config == null) {
             _state.value = _state.value.copy(config = api.config(), settingsOpen = false)
@@ -740,23 +885,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (_state.value.requestId != parseRequestId) return@launchTask
         _state.value = _state.value.copy(imageUri = retainedUri)
-        val encoded = withContext(Dispatchers.Default) { ImageEncoder.toJpegDataUrl(getApplication(), retainedUri) }
-        val input = ParseRequest(encoded, now())
-        var result = api.parse(input)
+        val localDraft = if (BuildConfig.PERSONAL_MODE) {
+            try {
+                readTripReceipt(getApplication(), retainedUri)?.toDraft(_state.value.config)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                // The usual recognition service also handles images the device cannot decode.
+                null
+            }
+        } else null
+        if (_state.value.requestId != parseRequestId) return@launchTask
+        val input by lazy { ParseRequest(ImageEncoder.toJpegDataUrl(getApplication(), retainedUri), now()) }
+        var result = localDraft ?: api.parse(withContext(Dispatchers.Default) { input })
         if (result.supported && result.values.isEmpty() && result.suggestedOptions.isEmpty() && _state.value.config?.fields?.isNotEmpty() == true) {
             val books = api.refreshCurrentPersonalBook()
             if (_state.value.requestId != parseRequestId) return@launchTask
             val book = books.books.firstOrNull { it.id == settings.currentBookId }
                 ?: error("重新识别前未找到当前账本，请刷新账本")
             _state.value = _state.value.copy(books = books, config = configFromBook(book))
-            result = api.parse(input)
+            result = api.parse(withContext(Dispatchers.Default) { input })
             if (result.supported && result.values.isEmpty() && result.suggestedOptions.isEmpty()) {
                 error("识别结果没有可填信息，截图和当前输入已保留，请重试或手动填写")
             }
         }
         if (_state.value.requestId != parseRequestId) return@launchTask
         if (!result.supported) {
-            _state.value = _state.value.copy(form = dynamicEmptyForm(_state.value.config), optionSuggestions = emptyMap(), error = "这不像单笔支付结果截图，请手动填写。")
+            _state.value = _state.value.copy(form = dynamicEmptyForm(_state.value.config), optionSuggestions = emptyMap(), error = "未识别到单笔支出，请检查截图是否包含完整金额和订单信息。")
         } else if (_state.value.config?.fields?.isNotEmpty() == true) {
             val fields = _state.value.config?.fields.orEmpty().associateBy { it.fieldId }
             val sanitized = sanitizeRecognizedValues(fields, result.values)
@@ -837,6 +992,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 message = null,
                 error = null,
                 imageUri = null,
+                recognizing = false,
                 requestId = UUID.randomUUID().toString(),
                 optionSuggestions = emptyMap(),
                 saveSucceeded = true,
@@ -907,7 +1063,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
     private fun toDisplayDate(value: String): String = runCatching { OffsetDateTime.parse(value).format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")) }.getOrElse { value.take(19).replace('T', ' ') }
 
-    private fun launchTask(operationMessage: String? = null, block: suspend () -> Unit) {
+    private fun launchTask(
+        operationMessage: String? = null,
+        recognitionRequestId: String? = null,
+        onStarted: ((Job) -> Unit)? = null,
+        block: suspend () -> Unit
+    ) {
         if (_state.value.busy) {
             _state.value = _state.value.copy(toastMessage = _state.value.operationMessage ?: "当前操作正在处理，请稍候")
             return
@@ -918,29 +1079,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             operationMessage = operationMessage,
             toastMessage = operationMessage ?: _state.value.toastMessage
         )
-        viewModelScope.launch {
-            taskMutex.withLock {
-                try {
+        val job = viewModelScope.launch {
+            try {
+                taskMutex.withLock {
                     withTimeout(60_000) { block() }
                     if (_state.value.books.books.isNotEmpty()) {
                         settings.cachedCatalog = Json.encodeToString(_state.value.books)
                         settings.currentBookId = _state.value.books.currentBookId.orEmpty()
                     }
-                } catch (e: TimeoutCancellationException) {
-                    _state.value = _state.value.copy(error = "处理超时，请检查网络后重试；当前输入和截图已保留", message = null)
-                } catch (e: CancellationException) { throw e
-                } catch (e: Exception) {
-                    _state.value = _state.value.copy(loginRequired = e is ApiFailure && e.status == 401, error = e.message ?: "操作失败", message = null)
-                } finally {
-                    _state.value = _state.value.copy(
-                        busy = false,
-                        processingBookId = null,
-                        operationMessage = null,
-                        syncingOptionFieldId = null
-                    )
                 }
+            } catch (e: TimeoutCancellationException) {
+                _state.value = _state.value.copy(error = "处理超时，请检查网络后重试；当前输入和截图已保留", message = null)
+            } catch (e: CancellationException) { throw e
+            } catch (e: Exception) {
+                _state.value = _state.value.copy(loginRequired = e is ApiFailure && e.status == 401, error = e.message ?: "操作失败", message = null)
+            } finally {
+                _state.value = _state.value.copy(
+                    busy = false,
+                    processingBookId = if (recognitionRequestId != null && _state.value.requestId != recognitionRequestId) _state.value.processingBookId else null,
+                    operationMessage = null,
+                    syncingOptionFieldId = null,
+                    recognizing = if (recognitionRequestId != null && _state.value.requestId == recognitionRequestId) false else _state.value.recognizing
+                )
             }
         }
+        onStarted?.invoke(job)
     }
 
     private fun launchSilentTask(block: suspend () -> Unit) {
@@ -952,6 +1115,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
     }
+
+    private val paymentAmountField = Regex("金额|支出|费用|付款")
+    private fun paymentAmount(value: String): String =
+        value.toDoubleOrNull()?.takeIf(Double::isFinite)?.let { String.format(java.util.Locale.US, "%.2f", abs(it)) } ?: value
 
     companion object {
         fun now(): String = OffsetDateTime.now(ZoneId.of("Asia/Shanghai")).format(DateTimeFormatter.ISO_OFFSET_DATE_TIME)

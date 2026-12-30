@@ -25,11 +25,13 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Backspace
@@ -37,7 +39,6 @@ import androidx.compose.material.icons.filled.Calculate
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.KeyboardArrowDown
@@ -75,6 +76,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
@@ -121,13 +123,14 @@ fun ScreenshotBookkeepingApp(vm: MainViewModel, onAccount: () -> Unit = {}) {
                     onNew = { imagePicker.launch("image/*") },
                     onRefresh = vm::refreshFromToolbar,
                     onSettings = vm::openSettings,
-                    enabled = true
+                    enabled = true,
+                    newEnabled = (!state.busy || state.recognizing) && state.processingBookId == null
                 )
             },
             snackbarHost = {}
         ) { padding ->
             Box(Modifier.fillMaxSize().padding(padding)) {
-                LedgerScreen(state, vm::updateForm, vm::save, vm::retryParse, vm::openBooks, vm::manageCurrentFields, vm::moveMainField, vm::persistMainFieldOrder, vm::restoreMainFieldOrder, vm::updateFieldOptions, vm::addFieldOption, vm::renameFieldOption)
+                LedgerScreen(state, vm::updateForm, vm::save, vm::retryParse, vm::openBooks, vm::requestSwitchBook, vm::manageCurrentFields, vm::moveMainField, vm::persistMainFieldOrder, vm::restoreMainFieldOrder, vm::updateFieldOptions, vm::addFieldOption, vm::renameFieldOption)
                 if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth().align(Alignment.TopCenter))
                 SnackbarHost(
                     hostState = snackbarHostState,
@@ -246,7 +249,7 @@ private fun SuccessDialog(demoMode: Boolean, tableName: String?, recordUrl: Stri
 }
 
 @Composable
-private fun AppBar(onNew: () -> Unit, onRefresh: () -> Unit, onSettings: () -> Unit, enabled: Boolean) {
+private fun AppBar(onNew: () -> Unit, onRefresh: () -> Unit, onSettings: () -> Unit, enabled: Boolean, newEnabled: Boolean) {
     Surface(modifier = Modifier.statusBarsPadding(), color = MaterialTheme.colorScheme.surface) {
         Row(
             Modifier.fillMaxWidth().height(56.dp).padding(start = 20.dp, end = 8.dp),
@@ -259,7 +262,7 @@ private fun AppBar(onNew: () -> Unit, onRefresh: () -> Unit, onSettings: () -> U
                 lineHeight = 28.sp,
                 fontWeight = FontWeight.Bold
             )
-            CompactIconButton(onClick = onNew, enabled = enabled) { Icon(Icons.Default.Add, "新建", Modifier.size(24.dp)) }
+            CompactIconButton(onClick = onNew, enabled = newEnabled) { Icon(Icons.Default.Add, "新建", Modifier.size(24.dp)) }
             CompactIconButton(onClick = onRefresh, enabled = enabled) { Icon(Icons.Default.Refresh, "刷新选项", Modifier.size(22.dp)) }
             CompactIconButton(onClick = onSettings, enabled = enabled) {
                 Icon(Icons.Default.Settings, "设置", Modifier.size(22.dp))
@@ -281,10 +284,14 @@ private fun CompactIconButton(onClick: () -> Unit, enabled: Boolean, content: @C
 }
 
 @Composable
-private fun LedgerScreen(state: UiState, update: (LedgerForm) -> Unit, save: () -> Unit, retry: () -> Unit, openBooks: () -> Unit, manageFields: () -> Unit, moveField: (String, Int) -> Unit, persistOrder: () -> Unit, restoreOrder: (List<String>) -> Unit, updateOptions: (String, List<String>) -> Unit, addOption: (String, String) -> Unit, renameOption: (String, String, String) -> Unit) {
+private fun LedgerScreen(state: UiState, update: (LedgerForm) -> Unit, save: () -> Unit, retry: () -> Unit, openBooks: () -> Unit, switchBook: (String) -> Unit, manageFields: () -> Unit, moveField: (String, Int) -> Unit, persistOrder: () -> Unit, restoreOrder: (List<String>) -> Unit, updateOptions: (String, List<String>) -> Unit, addOption: (String, String) -> Unit, renameOption: (String, String, String) -> Unit) {
     val form = state.form
-    val currentBook = state.books.books.find { it.id == state.books.currentBookId }
+    val displayedBooks = state.books.books.sortedBy { if (it.id == state.books.currentBookId) 0 else 1 }
+    val booksScrollState = rememberScrollState()
+    LaunchedEffect(state.books.currentBookId) { booksScrollState.animateScrollTo(0) }
     val scrollState = rememberScrollState()
+    val openingPayment = state.paymentStatus != null
+    LaunchedEffect(openingPayment) { if (openingPayment) scrollState.scrollTo(0) }
     val visibleFieldKeys = state.config?.fields.orEmpty().filter { it.fieldType in 1..5 }.map { it.fieldId }
     val reorderState = rememberReorderGroupState(scrollState, visibleFieldKeys)
     val focusManager = LocalFocusManager.current
@@ -317,7 +324,7 @@ private fun LedgerScreen(state: UiState, update: (LedgerForm) -> Unit, save: () 
 
         Row(Modifier.fillMaxWidth().height(40.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(
-                "当前账本",
+                "账本",
                 modifier = Modifier.weight(1f),
                 fontSize = 14.sp,
                 lineHeight = 20.sp,
@@ -328,54 +335,57 @@ private fun LedgerScreen(state: UiState, update: (LedgerForm) -> Unit, save: () 
                 Modifier
                     .height(40.dp)
                     .clip(RoundedCornerShape(10.dp))
-                    .clickable(enabled = !state.busy, onClick = openBooks)
+                    .clickable(
+                        enabled = (!state.busy || state.recognizing) && state.processingBookId == null,
+                        onClickLabel = "查看所有账本",
+                        role = Role.Button,
+                        onClick = openBooks
+                    )
                     .padding(horizontal = 6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(Icons.Default.SwapVert, null, Modifier.size(17.dp), tint = MaterialTheme.colorScheme.primary)
+                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
                 Spacer(Modifier.width(5.dp))
-                Text("切换", fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.primary)
+                Text("查看所有账本", fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.primary)
             }
         }
         Spacer(Modifier.height(12.dp))
-        Surface(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 78.dp)
-                .clickable(enabled = currentBook != null && !state.busy, onClick = manageFields),
-            shape = RoundedCornerShape(16.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerLow,
-            border = BorderStroke(1.dp, Color(0xFFEEE3DD))
-        ) {
-            Column(Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
-                Text(
-                    currentBook?.bookName ?: state.config?.bookName ?: "尚未设置记账表格",
-                    fontSize = 16.sp,
-                    lineHeight = 23.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                (currentBook?.tableName ?: state.config?.tableName)?.let {
-                    Spacer(Modifier.height(7.dp))
-                    Text(
-                        it,
-                        fontSize = 14.sp,
-                        lineHeight = 20.sp,
-                        color = Color(0xFF625B62),
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+        val needsRepair = state.error?.let { error -> listOf("字段已变", "字段映射", "表结构", "字段不存在").any(error::contains) } == true
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val cardWidth = if (displayedBooks.size <= 1) maxWidth else maxWidth * 0.76f
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(booksScrollState),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (displayedBooks.isEmpty()) {
+                    LedgerBookCard(
+                        name = state.config?.bookName ?: "尚未设置记账表格",
+                        tableName = state.config?.tableName,
+                        current = true,
+                        processing = false,
+                        needsRepair = needsRepair,
+                        enabled = state.config != null && !state.busy,
+                        modifier = Modifier.width(cardWidth),
+                        onClick = manageFields
                     )
-                }
-                if (state.error?.let { error -> listOf("字段已变", "字段映射", "表结构", "字段不存在").any(error::contains) } == true) {
-                    Spacer(Modifier.height(4.dp))
-                    Text("需要修复", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelMedium)
+                } else displayedBooks.forEach { book ->
+                    val current = book.id == state.books.currentBookId
+                    LedgerBookCard(
+                        name = book.bookName,
+                        tableName = book.tableName,
+                        current = current,
+                        processing = state.processingBookId == book.id,
+                        needsRepair = current && needsRepair,
+                        enabled = if (current) !state.busy && state.processingBookId == null
+                            else (!state.busy || state.recognizing) && state.processingBookId == null,
+                        modifier = Modifier.width(cardWidth),
+                        onClick = { if (current) manageFields() else switchBook(book.id) }
+                    )
                 }
             }
         }
 
-        state.message?.let {
+        (state.paymentStatus ?: state.message)?.let {
             Spacer(Modifier.height(12.dp))
             Text(it, color = MaterialTheme.colorScheme.primary)
         }
@@ -454,7 +464,7 @@ private fun LedgerScreen(state: UiState, update: (LedgerForm) -> Unit, save: () 
             Spacer(Modifier.height(40.dp))
             Button(
                 onClick = if (state.config == null) openBooks else save,
-                enabled = !state.busy && state.configured,
+                enabled = !state.busy && !state.recognizing && state.configured,
                 modifier = Modifier.fillMaxWidth().height(54.dp),
                 shape = RoundedCornerShape(17.dp)
             ) { Text(if (state.busy && state.operationMessage?.contains("写入飞书") == true) "正在记录…" else if (state.config == null) "先设置记账表格" else "记录到当前账本", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
@@ -491,12 +501,58 @@ private fun LedgerScreen(state: UiState, update: (LedgerForm) -> Unit, save: () 
         Spacer(Modifier.height(32.dp))
         Button(
             onClick = if (state.config == null) openBooks else save,
-            enabled = !state.busy && state.configured,
+            enabled = !state.busy && !state.recognizing && state.configured,
             modifier = Modifier.fillMaxWidth().height(54.dp),
             shape = RoundedCornerShape(17.dp)
         ) { Text(if (state.busy && state.operationMessage?.contains("写入飞书") == true) "正在记录…" else if (state.config == null) "先设置记账表格" else "记录到当前账本") }
         Spacer(Modifier.height(12.dp))
         Text("提示：支付后截图，在系统截图预览中点“分享”并选择“截图记账”。", modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+@Composable
+private fun LedgerBookCard(
+    name: String,
+    tableName: String?,
+    current: Boolean,
+    processing: Boolean,
+    needsRepair: Boolean,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    Surface(
+        modifier = modifier.heightIn(min = 94.dp).clickable(
+            enabled = enabled,
+            onClickLabel = if (current) "查看$name 的字段" else "切换到$name",
+            role = Role.Button,
+            onClick = onClick
+        ),
+        shape = RoundedCornerShape(16.dp),
+        color = if (current) MaterialTheme.colorScheme.surfaceContainerLow else MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, if (current) Color(0xFFEAD9CF) else MaterialTheme.colorScheme.outlineVariant)
+    ) {
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(name, Modifier.weight(1f), fontSize = 16.sp, lineHeight = 23.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Spacer(Modifier.width(8.dp))
+                if (processing) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                else Text(
+                    if (current) "当前" else "切换",
+                    color = if (current) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+            tableName?.let {
+                Spacer(Modifier.height(6.dp))
+                Text(it, fontSize = 13.sp, lineHeight = 19.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            if (needsRepair) {
+                Spacer(Modifier.height(4.dp))
+                Text("需要修复字段", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelMedium)
+            }
+        }
     }
 }
 
@@ -1401,7 +1457,19 @@ private fun SettingsDialog(state: UiState, save: (String, String, String) -> Uni
     val maskedKey = "••••••••••••"
     var key by remember(state.settingsOpen) { mutableStateOf(if (state.configured) maskedKey else "") }
     var keyChanged by remember(state.settingsOpen) { mutableStateOf(false) }
-    var listenerEnabled by remember { mutableStateOf(PaymentNotificationBridge.listenerEnabled(context) && PaymentNotificationBridge.promptsEnabled(context)) }
+    var listenerPermissionEnabled by remember { mutableStateOf(PaymentNotificationBridge.listenerEnabled(context) && PaymentNotificationBridge.promptsEnabled(context)) }
+    var listenerConnected by remember { mutableStateOf(PaymentNotificationBridge.listenerConnected(context)) }
+    var notificationDiagnostic by remember { mutableStateOf(PaymentNotificationBridge.diagnosticSummary(context)) }
+    var notificationTestStatus by remember { mutableStateOf(PaymentNotificationBridge.testStatus(context)) }
+    var notificationHeadsUp by remember { mutableStateOf(PaymentNotificationBridge.headsUpAllowed(context)) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            listenerConnected = PaymentNotificationBridge.listenerConnected(context)
+            notificationDiagnostic = PaymentNotificationBridge.diagnosticSummary(context)
+            notificationTestStatus = PaymentNotificationBridge.testStatus(context)
+            kotlinx.coroutines.delay(1_000L)
+        }
+    }
     var pageShortcutEnabled by remember { mutableStateOf(PaymentPageAccessibilityService.enabled(context)) }
     val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
@@ -1410,7 +1478,10 @@ private fun SettingsDialog(state: UiState, save: (String, String, String) -> Uni
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                listenerEnabled = PaymentNotificationBridge.listenerEnabled(context) && PaymentNotificationBridge.promptsEnabled(context)
+                listenerPermissionEnabled = PaymentNotificationBridge.listenerEnabled(context) && PaymentNotificationBridge.promptsEnabled(context)
+                listenerConnected = PaymentNotificationBridge.listenerConnected(context)
+                notificationDiagnostic = PaymentNotificationBridge.diagnosticSummary(context)
+                notificationHeadsUp = PaymentNotificationBridge.headsUpAllowed(context)
                 pageShortcutEnabled = PaymentPageAccessibilityService.enabled(context)
             }
         }
@@ -1445,14 +1516,32 @@ private fun SettingsDialog(state: UiState, save: (String, String, String) -> Uni
                 when (page) {
                     SettingsPage.ROOT -> SettingsRoot(
                         state = state,
-                        listenerEnabled = listenerEnabled,
+                        listenerPermissionEnabled = listenerPermissionEnabled,
+                        listenerConnected = listenerConnected,
                         pageShortcutEnabled = pageShortcutEnabled,
                         onPage = { page = it }
                     )
                     SettingsPage.NOTIFICATION -> NotificationSettingsDetail(
-                        enabled = listenerEnabled,
-                        onTest = { PaymentNotificationBridge.showTestPrompt(context) },
+                        permissionEnabled = listenerPermissionEnabled,
+                        connected = listenerConnected,
+                        diagnostic = notificationDiagnostic,
+                        testStatus = notificationTestStatus,
+                        headsUp = notificationHeadsUp,
+                        onTest = {
+                            runCatching { PaymentNotificationBridge.showTestPrompt(context) }
+                                .onFailure {
+                                    android.widget.Toast.makeText(context, "测试提醒未发出，请检查系统通知设置", android.widget.Toast.LENGTH_SHORT).show()
+                                }
+                            notificationTestStatus = PaymentNotificationBridge.testStatus(context)
+                        },
                         onOpenPermission = {
+                            if (listenerPermissionEnabled && !listenerConnected) {
+                                android.widget.Toast.makeText(
+                                    context,
+                                    "请先关闭“截图记账”的通知使用权，再重新开启",
+                                    android.widget.Toast.LENGTH_LONG
+                                ).show()
+                            }
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                                 notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
                             } else if (PaymentNotificationBridge.listenerEnabled(context) && !PaymentNotificationBridge.promptsEnabled(context)) {
@@ -1462,7 +1551,16 @@ private fun SettingsDialog(state: UiState, save: (String, String, String) -> Uni
                     )
                     SettingsPage.PAGE_SHORTCUT -> PageShortcutSettingsDetail(
                         enabled = pageShortcutEnabled,
-                        onOpenPermission = { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                        onOpenPermission = {
+                            if (pageShortcutEnabled) {
+                                android.widget.Toast.makeText(
+                                    context,
+                                    "请在系统设置中选择“截图记账-自动记账”，关闭顶部的“使用”",
+                                    android.widget.Toast.LENGTH_LONG
+                                ).show()
+                            }
+                            context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                        }
                     )
                     SettingsPage.SHARE_SCREENSHOT -> ShareScreenshotSettingsDetail()
                     SettingsPage.SERVICE -> ServiceSettingsDetail(
@@ -1482,13 +1580,19 @@ private fun SettingsDialog(state: UiState, save: (String, String, String) -> Uni
 }
 
 @Composable
-private fun SettingsRoot(state: UiState, listenerEnabled: Boolean, pageShortcutEnabled: Boolean, onPage: (SettingsPage) -> Unit) {
+private fun SettingsRoot(state: UiState, listenerPermissionEnabled: Boolean, listenerConnected: Boolean, pageShortcutEnabled: Boolean, onPage: (SettingsPage) -> Unit) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 8.dp)) {
         Text("设置快捷记账方式和账本连接。", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp, lineHeight = 20.sp)
         Spacer(Modifier.height(24.dp))
         SettingsSectionTitle("快捷记账")
         SettingsListRow(Icons.Default.TouchApp, "页面智能监测", "在支付或订单页点击浮动按钮，截屏并识别", if (pageShortcutEnabled) "已开启" else "未开启", pageShortcutEnabled) { onPage(SettingsPage.PAGE_SHORTCUT) }
-        SettingsListRow(Icons.Default.NotificationsNone, "系统通知提醒", "收到支付或转账通知后，点击提醒填入账目", if (listenerEnabled) "已开启" else "未开启", listenerEnabled) { onPage(SettingsPage.NOTIFICATION) }
+        val notificationReady = listenerPermissionEnabled && listenerConnected
+        val notificationStatus = when {
+            notificationReady -> "已开启"
+            listenerPermissionEnabled -> "需重连"
+            else -> "未开启"
+        }
+        SettingsListRow(Icons.Default.NotificationsNone, "系统通知提醒", "收到支付或转账通知后，点击提醒填入账目", notificationStatus, notificationReady) { onPage(SettingsPage.NOTIFICATION) }
         SettingsListRow(Icons.Default.Share, "截图分享识别", "截图后从系统分享面板发送到“截图记账”", "已开启", true) { onPage(SettingsPage.SHARE_SCREENSHOT) }
         Spacer(Modifier.height(28.dp))
         SettingsSectionTitle("账本与服务")
@@ -1523,14 +1627,48 @@ private fun SettingsListRow(icon: ImageVector, title: String, subtitle: String, 
 }
 
 @Composable
-private fun NotificationSettingsDetail(enabled: Boolean, onTest: () -> Unit, onOpenPermission: () -> Unit) {
+private fun NotificationSettingsDetail(
+    permissionEnabled: Boolean,
+    connected: Boolean,
+    diagnostic: String,
+    testStatus: String,
+    headsUp: Boolean,
+    onTest: () -> Unit,
+    onOpenPermission: () -> Unit
+) {
+    val ready = permissionEnabled && connected
+    val reconnectRequired = permissionEnabled && !connected
     SettingsDetailBody(
-        title = if (enabled) "已开启" else "支付完成，少填几项",
-        description = if (enabled) "通知读取和提醒权限均已开启。可以先发送一条测试提醒，确认系统没有拦截。" else "在本机识别支付宝、微信、云闪付和常见银行的支付或转账通知。",
-        notes = listOf("支持的通知" to "支付、转账、银行卡消费", "工作方式" to "支付 App 发出通知后识别", "隐私" to "只在本机筛选通知内容"),
-        secondaryAction = if (enabled) "发送测试提醒" else null,
+        title = when {
+            ready -> "已开启"
+            reconnectRequired -> "监听未连接"
+            else -> "支付完成，少填几项"
+        },
+        description = when {
+            ready -> "收到可识别的支付通知时会自动提醒。测试可检查截图记账的通知和监听回调，银行和支付应用的通知结果见下方。"
+            reconnectRequired -> "系统保留了通知使用权，但监听服务没有真正连接，因此收不到银行和支付应用通知。"
+            else -> "在本机识别支付宝、微信、云闪付和常见银行的支付或转账通知。"
+        },
+        notes = listOf(
+            "支持的通知" to "支付、转账、银行卡消费",
+            "系统横幅" to if (headsUp) "通知频道允许弹出" else "请在系统通知设置中开启弹出提醒",
+            "测试结果" to testStatus,
+            "真实通知诊断" to diagnostic
+        ),
+        guideTitle = "重新连接方法",
+        guide = if (reconnectRequired) listOf(
+            "点击上方“重新连接通知监听”，进入通知使用权设置",
+            "找到“截图记账”，先关闭通知使用权",
+            "等待 2 秒后重新开启通知使用权",
+            "返回截图记账，状态应更新为“已开启”"
+        ) else emptyList(),
+        secondaryAction = if (ready) "发送测试提醒" else null,
         onSecondaryAction = onTest,
-        action = if (enabled) "关闭该记账方式" else "开启系统通知提醒",
+        action = when {
+            reconnectRequired -> "重新连接通知监听"
+            ready -> "关闭该记账方式"
+            else -> "开启系统通知提醒"
+        },
         onAction = onOpenPermission
     )
 }
@@ -1541,12 +1679,19 @@ private fun PageShortcutSettingsDetail(enabled: Boolean, onOpenPermission: () ->
         title = if (enabled) "已开启" else "支付页上直接记账",
         description = "识别到支付、转账或订单详情页时，右下角会出现“截图记账”。",
         notes = listOf("截屏时机" to "只有点击按钮后", "使用范围" to "支付宝、微信、云闪付及常见银行", "系统权限" to if (enabled) "已允许" else "需要手动开启无障碍权限"),
-        guide = if (enabled) emptyList() else listOf(
-            "点击下方“前往系统设置”",
+        guideTitle = if (enabled) "关闭方法" else "开启方法",
+        guide = if (enabled) listOf(
+            "点击上方“关闭该记账方式”，进入系统无障碍设置",
+            "在“已下载的应用”中选择“截图记账-自动记账”",
+            "关闭页面顶部的“使用”开关",
+            "返回截图记账，状态会自动更新为“未开启”"
+        ) else listOf(
+            "点击上方“前往系统设置”",
             "在“辅助功能”页面点击“已下载的应用”",
             "选择“截图记账-自动记账”，开启页面顶部的“使用”",
             "保持下方的“快捷方式”关闭，它是系统服务开关，不是记账按钮"
         ),
+        guideFootnote = "不需要开启“无障碍功能菜单”或“快捷方式”。真正的“截图记账”按钮只会在支付或订单页面出现。",
         action = if (enabled) "关闭该记账方式" else "前往系统设置",
         onAction = onOpenPermission
     )
@@ -1590,6 +1735,8 @@ private fun SettingsDetailBody(
     description: String,
     notes: List<Pair<String, String>>,
     guide: List<String> = emptyList(),
+    guideTitle: String = "开启方法",
+    guideFootnote: String? = null,
     secondaryAction: String? = null,
     onSecondaryAction: () -> Unit = {},
     action: String,
@@ -1605,11 +1752,19 @@ private fun SettingsDetailBody(
             }
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         }
+        Spacer(Modifier.height(24.dp))
+        Button(onClick = onAction, Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(15.dp)) { Text(action, fontWeight = FontWeight.Bold) }
+        secondaryAction?.let { label ->
+            Spacer(Modifier.height(10.dp))
+            OutlinedButton(onClick = onSecondaryAction, Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(15.dp)) {
+                Text(label, fontWeight = FontWeight.SemiBold)
+            }
+        }
         if (guide.isNotEmpty()) {
-            Spacer(Modifier.height(20.dp))
+            Spacer(Modifier.height(16.dp))
             Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, shape = RoundedCornerShape(15.dp)) {
                 Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(13.dp)) {
-                    Text("开启方法", fontSize = 15.sp, lineHeight = 21.sp, fontWeight = FontWeight.Bold)
+                    Text(guideTitle, fontSize = 15.sp, lineHeight = 21.sp, fontWeight = FontWeight.Bold)
                     guide.forEachIndexed { index, step ->
                         Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(11.dp)) {
                             Surface(shape = RoundedCornerShape(8.dp), color = Color(0xFFF0E9ED), modifier = Modifier.size(26.dp)) {
@@ -1618,16 +1773,10 @@ private fun SettingsDetailBody(
                             Text(step, Modifier.weight(1f).padding(top = 3.dp), fontSize = 13.sp, lineHeight = 20.sp)
                         }
                     }
-                    Text("不需要开启“无障碍功能菜单”或“快捷方式”。真正的“截图记账”按钮只会在支付或订单页面出现。", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp, lineHeight = 18.sp)
+                    guideFootnote?.let {
+                        Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp, lineHeight = 18.sp)
+                    }
                 }
-            }
-        }
-        Spacer(Modifier.height(24.dp))
-        Button(onClick = onAction, Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(15.dp)) { Text(action, fontWeight = FontWeight.Bold) }
-        secondaryAction?.let { label ->
-            Spacer(Modifier.height(10.dp))
-            OutlinedButton(onClick = onSecondaryAction, Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(15.dp)) {
-                Text(label, fontWeight = FontWeight.SemiBold)
             }
         }
     }
@@ -1668,6 +1817,6 @@ private fun LedgerScreenPreview() {
         message = "AI 已识别支付结果，请确认后保存"
     )
     MaterialTheme(colorScheme = lightColorScheme(primary = Color(0xFFF47B20), secondary = Color(0xFF7A4E2D))) {
-        LedgerScreen(state = state, update = {}, save = {}, retry = {}, openBooks = {}, manageFields = {}, moveField = { _, _ -> }, persistOrder = {}, restoreOrder = {}, updateOptions = { _, _ -> }, addOption = { _, _ -> }, renameOption = { _, _, _ -> })
+        LedgerScreen(state = state, update = {}, save = {}, retry = {}, openBooks = {}, switchBook = {}, manageFields = {}, moveField = { _, _ -> }, persistOrder = {}, restoreOrder = {}, updateOptions = { _, _ -> }, addOption = { _, _ -> }, renameOption = { _, _, _ -> })
     }
 }

@@ -15,4 +15,8 @@ class PaymentPageMatcherTest {
         assertFalse(PaymentPageMatcher.isDetailPage("微信支付 交易记录 查看详情"))
         assertFalse(PaymentPageMatcher.isDetailPage("订单列表 支付成功"))
     }
+    @Test fun recentWechatDetailWithoutVisibleTitleIsSupported() {
+        assertTrue(PaymentPageMatcher.isDetailPage("当前状态 已完成 商户全称 早餐店 支付方式 零钱 交易单号 420000"))
+        assertFalse(PaymentPageMatcher.isDetailPage("微信支付 交易记录 10月 早餐店 25.00"))
+    }
 }

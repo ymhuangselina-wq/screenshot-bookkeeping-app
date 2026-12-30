@@ -29,8 +29,10 @@ class PaymentPageAccessibilityService : AccessibilityService() {
     private var visiblePackage: String? = null
     private var lastDecision: String? = null
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
-    private val monitorThread = android.os.HandlerThread("PaymentPageMonitor").apply { start() }
-    private val monitorHandler = android.os.Handler(monitorThread.looper)
+    // Accessibility window APIs and overlay tokens belong to the service's main
+    // thread. Reading them from a HandlerThread returns null/stale roots on some
+    // Android builds (notably when WeChat uses a WebView).
+    private val monitorHandler = mainHandler
     @Volatile private var capturing = false
     private var captureStartedAt = 0L
     private var lastMonitorLog = 0L
@@ -87,16 +89,22 @@ class PaymentPageAccessibilityService : AccessibilityService() {
             eventPackage !in supportedPagePackages && eventPackage != "com.android.systemui") {
             hideOverlay()
         }
-        // Do not recursively scan on every content/overlay event. The periodic
-        // reconciliation already checks fresh windows and coalesces bursts.
+        if (eventPackage in supportedPagePackages) {
+            monitorHandler.removeCallbacks(inspectAfterEvent)
+            monitorHandler.postDelayed(inspectAfterEvent, 120)
+        }
     }
 
+    private val inspectAfterEvent = Runnable { if (!capturing) inspectActivePage() }
+
     private fun inspectActivePage() {
-        val applicationWindow = windows.firstOrNull {
-            it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION &&
-                (it.isActive || it.isFocused)
-        }
-        val root = applicationWindow?.root ?: rootInActiveWindow?.takeUnless {
+        val supportedRoots = windows.asSequence()
+            .filter { it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION }
+            .mapNotNull { window -> window.root?.let { root -> Triple(window, root, root.packageName?.toString().orEmpty()) } }
+            .filter { (_, _, packageName) -> packageName in supportedPagePackages }
+            .sortedByDescending { (window, _, _) -> if (window.isFocused) 2 else if (window.isActive) 1 else 0 }
+            .toList()
+        val root = supportedRoots.firstOrNull()?.second ?: rootInActiveWindow?.takeUnless {
             // A floating accessibility window can temporarily become the
             // active root. Never use that as the foreground application.
             it.packageName?.toString() == this.packageName && overlay?.visibility == android.view.View.VISIBLE
@@ -131,7 +139,7 @@ class PaymentPageAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         monitorHandler.removeCallbacks(reconcilePage)
-        monitorThread.quitSafely()
+        monitorHandler.removeCallbacks(inspectAfterEvent)
         overlay?.let { runCatching { overlayWindowManager?.removeViewImmediate(it) } }
         overlay = null
         overlayWindowManager = null
@@ -155,14 +163,10 @@ class PaymentPageAccessibilityService : AccessibilityService() {
         }
         if (android.os.SystemClock.elapsedRealtime() < overlayRetryAfter) return
         overlay = null
-        // A reconnected accessibility service can retain a WindowManager with
-        // an expired overlay token. A fresh display context obtains the token
-        // for the current accessibility connection instead of reusing it.
-        val display = getSystemService(android.hardware.display.DisplayManager::class.java)
-            .getDisplay(Display.DEFAULT_DISPLAY) ?: return
-        val overlayContext = createDisplayContext(display)
-        val windowManager = overlayContext.getSystemService(WindowManager::class.java)
-        val button = TextView(overlayContext).apply {
+        // TYPE_ACCESSIBILITY_OVERLAY must use the WindowManager and token owned
+        // by this AccessibilityService. A display context can lose that token.
+        val windowManager = getSystemService(WindowManager::class.java)
+        val button = TextView(this).apply {
             text = "截图记账"
             textSize = 15f
             setTextColor(Color.WHITE)

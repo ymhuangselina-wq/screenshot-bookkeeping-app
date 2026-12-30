@@ -58,7 +58,7 @@ fun PersonalBookFlow(state: UiState, vm: MainViewModel) {
         }
     }
     BackHandler(
-        enabled = !state.busy && !(onboarding && state.bookScreen == BookScreen.CONNECT),
+        enabled = (!state.busy || state.recognizing) && state.processingBookId == null && !(onboarding && state.bookScreen == BookScreen.CONNECT),
         onBack = when {
             onboarding && state.bookScreen == BookScreen.MAP_FIELDS -> vm::startConnectBook
             state.bookScreen == BookScreen.MANAGE_FIELDS -> vm::closeManagedFields
@@ -236,7 +236,7 @@ fun PersonalBookFlow(state: UiState, vm: MainViewModel) {
                             current -> CurrentBadge()
                             else -> Button(
                                 onClick = { vm.requestSwitchBook(book.id) },
-                                enabled = !state.busy,
+                                enabled = (!state.busy || state.recognizing) && state.processingBookId == null,
                                 modifier = Modifier.height(40.dp),
                                 shape = RoundedCornerShape(10.dp),
                                 contentPadding = PaddingValues(horizontal = 14.dp),

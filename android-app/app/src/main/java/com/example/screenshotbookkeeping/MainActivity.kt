@@ -19,11 +19,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         PaymentPageAccessibilityService.hideForAppForeground()
-        if (PaymentNotificationBridge.listenerEnabled(this)) {
-            android.service.notification.NotificationListenerService.requestRebind(
-                android.content.ComponentName(this, PaymentNotificationListener::class.java)
-            )
-        }
+        PaymentNotificationBridge.reconnectIfNeeded(this)
     }
     private var pendingOAuth by mutableStateOf<Uri?>(null)
     private var pendingUri by mutableStateOf<Uri?>(null)
@@ -32,11 +28,6 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        if (PaymentNotificationBridge.listenerEnabled(this)) {
-            android.service.notification.NotificationListenerService.requestRebind(
-                android.content.ComponentName(this, PaymentNotificationListener::class.java)
-            )
-        }
         pendingOAuth = oauthLink(intent)
         pendingUri = sharedImage(intent)
         pendingPayment = paymentNotice(intent)
@@ -45,11 +36,14 @@ class MainActivity : ComponentActivity() {
                 val vm: MainViewModel = viewModel()
                 ScreenshotBookkeepingApp(vm)
                 val ledger by vm.state.collectAsStateWithLifecycle()
-                LaunchedEffect(pendingUri, ledger.busy, ledger.config) {
-                    if (!ledger.busy && ledger.config != null) pendingUri?.let { uri -> vm.acceptSharedImage(uri); pendingUri = null }
+                LaunchedEffect(pendingUri, ledger.busy, ledger.config, ledger.processingBookId) {
+                    if (!ledger.busy && ledger.processingBookId == null && ledger.config != null) pendingUri?.let { uri -> vm.acceptSharedImage(uri); pendingUri = null }
                 }
-                LaunchedEffect(pendingPayment, ledger.busy, ledger.config) {
-                    if (!ledger.busy && ledger.config != null) pendingPayment?.let { notice -> vm.acceptPaymentNotification(notice); pendingPayment = null }
+                LaunchedEffect(pendingPayment) {
+                    pendingPayment?.let { notice ->
+                        vm.acceptPaymentNotification(notice)
+                        consumePaymentIntent()
+                    }
                 }
                 return@setContent
             }
@@ -70,11 +64,14 @@ class MainActivity : ComponentActivity() {
                     val ledger by vm.state.collectAsStateWithLifecycle()
                     LaunchedEffect(Unit) { if (!vm.state.value.busy) vm.refreshConfig() }
                     LaunchedEffect(ledger.loginRequired) { if (ledger.loginRequired) auth.requireLogin() }
-                    LaunchedEffect(pendingUri, ledger.busy, ledger.config) {
-                        if (!ledger.busy && ledger.config != null) pendingUri?.let { uri -> vm.acceptSharedImage(uri); pendingUri = null }
+                    LaunchedEffect(pendingUri, ledger.busy, ledger.config, ledger.processingBookId) {
+                        if (!ledger.busy && ledger.processingBookId == null && ledger.config != null) pendingUri?.let { uri -> vm.acceptSharedImage(uri); pendingUri = null }
                     }
-                    LaunchedEffect(pendingPayment, ledger.busy, ledger.config) {
-                        if (!ledger.busy && ledger.config != null) pendingPayment?.let { notice -> vm.acceptPaymentNotification(notice); pendingPayment = null }
+                    LaunchedEffect(pendingPayment, ledger.busy, ledger.config, ledger.processingBookId) {
+                        if (!ledger.busy && ledger.processingBookId == null && ledger.config != null) pendingPayment?.let { notice ->
+                            vm.acceptPaymentNotification(notice)
+                            consumePaymentIntent()
+                        }
                     }
                 }
             } else MultiplayerApp(auth)
@@ -85,8 +82,16 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         pendingOAuth = oauthLink(intent)
         pendingUri = sharedImage(intent)
-        pendingPayment = paymentNotice(intent)
+        paymentNotice(intent)?.let { pendingPayment = it }
         setIntent(intent)
+    }
+
+    private fun consumePaymentIntent() {
+        pendingPayment = null
+        intent.removeExtra(PaymentNotificationBridge.EXTRA_SOURCE)
+        intent.removeExtra(PaymentNotificationBridge.EXTRA_AMOUNT)
+        intent.removeExtra(PaymentNotificationBridge.EXTRA_MERCHANT)
+        intent.removeExtra(PaymentNotificationBridge.EXTRA_PLATFORM)
     }
 
     private fun oauthLink(intent: Intent): Uri? = intent.data?.takeIf {
@@ -106,12 +111,13 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun paymentNotice(intent: Intent): PaymentNotice? {
-        val amount = intent.getStringExtra(PaymentNotificationBridge.EXTRA_AMOUNT)?.takeIf(String::isNotBlank) ?: return null
+        val source = intent.getStringExtra(PaymentNotificationBridge.EXTRA_SOURCE).orEmpty()
+        if (source.isBlank()) return null
         return PaymentNotice(
-            amount = amount,
+            amount = intent.getStringExtra(PaymentNotificationBridge.EXTRA_AMOUNT).orEmpty(),
             merchant = intent.getStringExtra(PaymentNotificationBridge.EXTRA_MERCHANT).orEmpty().ifBlank { "支付消费" },
             platform = intent.getStringExtra(PaymentNotificationBridge.EXTRA_PLATFORM).orEmpty(),
-            sourceText = intent.getStringExtra(PaymentNotificationBridge.EXTRA_SOURCE).orEmpty()
+            sourceText = source
         )
     }
 }
